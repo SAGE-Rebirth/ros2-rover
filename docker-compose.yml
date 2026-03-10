@@ -1,0 +1,276 @@
+version: "3.8"
+
+services:
+  ros2:
+    build:
+      context: .
+      dockerfile: docker/ros2/Dockerfile
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+
+    container_name: ros2_core
+
+    network_mode: host
+
+    volumes:
+      - ./workspace:/workspace
+      - ./config:/config
+
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      - TORCH_DEVICE=${TORCH_DEVICE:-cpu}
+      - PYTORCH_ENABLE_MPS_FALLBACK=${PYTORCH_ENABLE_MPS_FALLBACK:-1}
+      - PYTHONUNBUFFERED=1
+      - ROS_LOG_DIR=/workspace/logs
+
+    deploy:
+      resources:
+        limits:
+          memory: ${CONTAINER_MEMORY:-4G}
+
+    stdin_open: true
+    tty: true
+
+    command: bash
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          'import torch; print(f''PyTorch device: {torch.device("cpu")}'')',
+        ]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  rosbridge:
+    build:
+      context: .
+      dockerfile: docker/ros2/Dockerfile
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+
+    container_name: rosbridge_server
+
+    network_mode: host
+
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      - PYTHONUNBUFFERED=1
+
+    depends_on:
+      ros2:
+        condition: service_healthy
+
+    command: >
+      bash -c "source /opt/ros/humble/setup.bash &&
+               ros2 launch rosbridge_server rosbridge_websocket_launch.xml"
+
+    healthcheck:
+      test:
+        ["CMD", "bash", "-c", "ros2 service list | grep -q bridge || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Prometheus for metrics collection
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+
+    ports:
+      - "9090:9090"
+
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus_data:/prometheus
+
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+
+    environment:
+      - TZ=UTC
+
+    networks:
+      - monitoring
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--quiet",
+          "--tries=1",
+          "--spider",
+          "http://localhost:9090/-/healthy",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Grafana for visualization and dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+
+    ports:
+      - "3000:3000"
+
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_INSTALL_PLUGINS=grafana-piechart-panel
+      - GF_PATHS_PROVISIONING=/etc/grafana/provisioning
+      - GF_LOG_MODE=console
+      - TZ=UTC
+
+    volumes:
+      - ./monitoring/grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+
+    networks:
+      - monitoring
+
+    depends_on:
+      - prometheus
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--quiet",
+          "--tries=1",
+          "--spider",
+          "http://localhost:3000/api/health",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Node Exporter for host metrics (runs on host network)
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node_exporter
+
+    ports:
+      - "9100:9100"
+
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+
+    networks:
+      - monitoring
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--quiet",
+          "--tries=1",
+          "-O",
+          "/dev/null",
+          "http://localhost:9100/",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # cAdvisor for Docker container metrics
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+
+    ports:
+      - "8080:8080"
+
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+    networks:
+      - monitoring
+
+    privileged: true
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--quiet",
+          "--tries=1",
+          "--spider",
+          "http://localhost:8080/healthz",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional: JupyterLab service for ML development
+  jupyter:
+    build:
+      context: .
+      dockerfile: docker/ros2/Dockerfile
+      args:
+        - BUILDKIT_INLINE_CACHE=1
+
+    container_name: jupyter_lab
+
+    ports:
+      - "8888:8888"
+
+    volumes:
+      - ./workspace:/workspace
+      - ./config:/config
+
+    environment:
+      - TORCH_DEVICE=${TORCH_DEVICE:-cpu}
+      - PYTORCH_ENABLE_MPS_FALLBACK=${PYTORCH_ENABLE_MPS_FALLBACK:-1}
+      - PYTHONUNBUFFERED=1
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+
+    deploy:
+      resources:
+        limits:
+          memory: ${CONTAINER_MEMORY:-4G}
+
+    command: >
+      bash -c "source /opt/ros/humble/setup.bash &&
+               jupyter lab --ip=0.0.0.0 --allow-root --no-browser
+               --NotebookApp.token='' --NotebookApp.password=''"
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/api/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  monitoring:
+    driver: bridge
